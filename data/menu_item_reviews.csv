@@ -1,0 +1,3 @@
+Restaurant,External restaurant ID,Country,Country code,City,Order ID,Order UUID,Date ordered,Item name,Currency code,Item price,Menu category,Special instructions,Rating date,Rating time,Rating value,Comment,Catering order?,External Item ID,External data,Fulfilment Type,Order Channel,Eats Brand,Rating tags
+Ali Baba's (Danforth),,Canada,CAN,Toronto,FC897,7abeca42-621d-55e4-818c-90bf01df2ca0,2026-01-15,Red Lentil soup,CAD,5.99,Red Lentil Soup & Rices & Sides,,2026-01-15,2026-01-15 22:55:58.000,1,,0,Red_Lentil_soup,,Delivery,Android,Uber Eats,
+Ali Baba's (Danforth),,Canada,CAN,Toronto,FC897,7abeca42-621d-55e4-818c-90bf01df2ca0,2026-01-15,Yellow Rice,CAD,5.99,Red Lentil Soup & Rices & Sides,,2026-01-15,2026-01-15 22:55:58.000,1,,0,Yellow_Rice,,Delivery,Android,Uber Eats,

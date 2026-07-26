@@ -1,0 +1,15 @@
+# Secrets — never commit your real API key
+.streamlit/secrets.toml
+
+# Saved AI-assistant chat threads — personal, not for version control
+chat_sessions/
+
+# Python
+venv/
+__pycache__/
+*.pyc
+.env
+
+# OS/editor cruft
+.DS_Store
+.vscode/
