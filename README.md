@@ -161,6 +161,15 @@ just pick at least one restaurant again to bring the charts back.
     disk automatically after every message (titled from your first message),
     so they're still there next time you open the app — each of the two
     logins keeps its own separate chat history.
+  - **📎 Attach files**: upload a PDF, Word document (.docx), or CSV directly
+    in the chat (under the "Attach files" expander). The assistant reads the
+    file's real content — full text for PDF/Word, shape + columns + a data
+    preview for CSV — and can answer questions about it or compare it
+    against the dashboard's current data (e.g. "does this uploaded invoice
+    match what the dashboard shows for that order?"). Attached files are
+    saved with the chat, so they're still there when you come back. Very
+    long files are truncated with a note, to keep each request reasonably
+    sized.
   - Answers are grounded in whatever branches/dates are selected in the
     sidebar, including the month-over-month trends. See section 3 for setup.
 

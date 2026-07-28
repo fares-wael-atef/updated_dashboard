@@ -23,11 +23,13 @@ Get a key at https://openrouter.ai/keys
 Browse models at https://openrouter.ai/models
 """
 import html
+import io
 import json
 import os
 import time
 import uuid
 from typing import Optional
+import pandas as pd
 import requests
 import streamlit as st
 
@@ -57,7 +59,101 @@ takeaway when there is one.
 provided instead of speaking in vague generalities.
 - If asked something outside the restaurant's data (general knowledge), you \
 may answer briefly, but steer back to how it could apply to the business.
+- If one or more files have been uploaded (PDF, Word doc, or CSV), their \
+extracted content appears below under "UPLOADED FILE(S)". Use it to answer \
+questions about the file directly, and — when relevant — compare it against \
+the CURRENT DATA SNAPSHOT (e.g. "does this uploaded report's numbers match \
+what the dashboard shows for that period?"). If a CSV was uploaded, you're \
+given its shape, columns, and a data preview rather than every row — say so \
+if a question needs more precision than that preview can give.
 """
+
+
+# ---------------------------------------------------------------------------
+# File upload extraction — PDF, DOCX, CSV
+# ---------------------------------------------------------------------------
+MAX_ATTACHMENT_CHARS = 18000  # keeps token usage/cost sane per uploaded file
+
+
+def _extract_pdf_text(file_bytes: bytes) -> str:
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        return "⚠️ PDF support requires the `pypdf` package — make sure it's in requirements.txt and reinstalled."
+    try:
+        reader = PdfReader(io.BytesIO(file_bytes))
+        pages = [page.extract_text() or "" for page in reader.pages]
+        text = "\n\n".join(pages).strip()
+        return text or "⚠️ No extractable text found in this PDF (it may be a scanned image without OCR)."
+    except Exception as e:
+        return f"⚠️ Couldn't read this PDF: {e}"
+
+
+def _extract_docx_text(file_bytes: bytes) -> str:
+    try:
+        import docx
+    except ImportError:
+        return "⚠️ Word doc support requires the `python-docx` package — make sure it's in requirements.txt and reinstalled."
+    try:
+        document = docx.Document(io.BytesIO(file_bytes))
+        parts = [p.text for p in document.paragraphs if p.text.strip()]
+        for table in document.tables:
+            for row in table.rows:
+                cells = [c.text.strip() for c in row.cells]
+                if any(cells):
+                    parts.append(" | ".join(cells))
+        text = "\n".join(parts).strip()
+        return text or "⚠️ No extractable text found in this document."
+    except Exception as e:
+        return f"⚠️ Couldn't read this Word document: {e}"
+
+
+def _extract_csv_summary(file_bytes: bytes, filename: str) -> str:
+    try:
+        df = pd.read_csv(io.BytesIO(file_bytes))
+    except Exception as e:
+        return f"⚠️ Couldn't read this CSV: {e}"
+    lines = [
+        f"CSV file \"{filename}\": {df.shape[0]:,} rows × {df.shape[1]} columns.",
+        "Columns: " + ", ".join(str(c) for c in df.columns),
+    ]
+    numeric = df.select_dtypes(include="number")
+    if not numeric.empty:
+        desc = numeric.describe().round(2)
+        lines.append("Numeric column summary (count/mean/std/min/quartiles/max):\n" + desc.to_string())
+    lines.append("First 15 rows:\n" + df.head(15).to_string())
+    return "\n\n".join(lines)
+
+
+def process_uploaded_file(uploaded_file) -> dict:
+    """Returns {'name', 'ext', 'content', 'truncated'} for one Streamlit
+    UploadedFile. Supports .pdf, .docx, .csv."""
+    name = uploaded_file.name
+    data = uploaded_file.getvalue()
+    ext = name.lower().rsplit(".", 1)[-1] if "." in name else ""
+
+    if ext == "pdf":
+        text = _extract_pdf_text(data)
+    elif ext in ("docx", "doc"):
+        text = _extract_docx_text(data)
+    elif ext == "csv":
+        text = _extract_csv_summary(data, name)
+    else:
+        text = f"⚠️ Unsupported file type \".{ext}\" — only PDF, Word (.docx), and CSV are supported."
+
+    truncated = len(text) > MAX_ATTACHMENT_CHARS
+    if truncated:
+        text = text[:MAX_ATTACHMENT_CHARS] + "\n\n…[truncated — file is longer than what's sent to the AI]"
+    return {"name": name, "ext": ext, "content": text, "truncated": truncated}
+
+
+def build_attachments_context(attachments: list) -> str:
+    if not attachments:
+        return ""
+    blocks = []
+    for a in attachments:
+        blocks.append(f"--- FILE: {a['name']} ---\n{a['content']}")
+    return "\n\n".join(blocks)
 
 
 # ---------------------------------------------------------------------------
@@ -85,7 +181,7 @@ def is_configured() -> bool:
     return bool(_get_api_key())
 
 
-def ask_gemini(user_message: str, chat_history: list, data_context: str) -> str:
+def ask_gemini(user_message: str, chat_history: list, data_context: str, attachments_context: str = "") -> str:
     """chat_history: list of {'role': 'user'|'assistant', 'text': str} for prior
     turns (not including the new user_message). Returns the assistant's reply
     text, or a human-readable error string starting with '⚠️' on failure."""
@@ -95,7 +191,11 @@ def ask_gemini(user_message: str, chat_history: list, data_context: str) -> str:
                 ".streamlit/secrets.toml (local) or to your Streamlit Cloud "
                 "app's Secrets, then reload.")
 
-    messages = [{"role": "system", "content": SYSTEM_PROMPT + "\n\nCURRENT DATA SNAPSHOT:\n" + data_context}]
+    system_content = SYSTEM_PROMPT + "\n\nCURRENT DATA SNAPSHOT:\n" + data_context
+    if attachments_context:
+        system_content += "\n\nUPLOADED FILE(S):\n" + attachments_context
+
+    messages = [{"role": "system", "content": system_content}]
     for h in chat_history:
         role = "assistant" if h["role"] in ("assistant", "model") else "user"
         messages.append({"role": role, "content": h["text"]})
@@ -163,15 +263,18 @@ def load_chat(username: str, chat_id: str) -> dict:
     path = os.path.join(_user_dir(username), f"{chat_id}.json")
     try:
         with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
+            data = json.load(f)
+            data.setdefault("attachments", [])
+            return data
     except Exception:
-        return {"id": chat_id, "title": "New chat", "messages": [], "updated_at": time.time()}
+        return {"id": chat_id, "title": "New chat", "messages": [], "attachments": [], "updated_at": time.time()}
 
 
-def save_chat(username: str, chat_id: str, title: str, messages: list):
+def save_chat(username: str, chat_id: str, title: str, messages: list, attachments: list = None):
     path = os.path.join(_user_dir(username), f"{chat_id}.json")
     with open(path, "w", encoding="utf-8") as f:
-        json.dump({"id": chat_id, "title": title, "messages": messages, "updated_at": time.time()}, f)
+        json.dump({"id": chat_id, "title": title, "messages": messages,
+                   "attachments": attachments or [], "updated_at": time.time()}, f)
 
 
 def delete_chat(username: str, chat_id: str):
@@ -235,6 +338,13 @@ def inject_chat_css(theme: dict):
 
         .chip-row {{ display:flex; flex-wrap:wrap; gap:8px; margin: 4px 0 18px 0; }}
 
+        .attach-chip {{
+            display:inline-flex; align-items:center; gap:6px;
+            background: {t['card']}; border: 1px solid {t['card_border']};
+            border-left: 3px solid {t['gold']}; border-radius: 10px;
+            padding: 6px 12px; margin: 4px 6px 4px 0; font-size: 0.9rem;
+        }}
+
         /* Chat history list (left rail) — the active chat uses Streamlit's
            native "primary" button styling for a clean highlighted look.
            Selector covers multiple Streamlit versions' DOM naming. */
@@ -269,10 +379,12 @@ def _ensure_active_chat(username: str):
             st.session_state.active_chat_id = chats[0]["id"]
             loaded = load_chat(username, chats[0]["id"])
             st.session_state.chat_messages = loaded["messages"]
+            st.session_state.chat_attachments = loaded.get("attachments", [])
         else:
             new_id = str(uuid.uuid4())[:8]
             st.session_state.active_chat_id = new_id
             st.session_state.chat_messages = []
+            st.session_state.chat_attachments = []
 
 
 def render_chat_tab(data_context: str, theme: dict, username: str = "guest"):
@@ -288,6 +400,7 @@ def render_chat_tab(data_context: str, theme: dict, username: str = "guest"):
             new_id = str(uuid.uuid4())[:8]
             st.session_state.active_chat_id = new_id
             st.session_state.chat_messages = []
+            st.session_state.chat_attachments = []
             st.rerun()
 
         chats = list_chats(username)
@@ -300,7 +413,9 @@ def render_chat_tab(data_context: str, theme: dict, username: str = "guest"):
                 if st.button(c["title"], key=f"chat_sel_{c['id']}", use_container_width=True,
                              type="primary" if is_active else "secondary"):
                     st.session_state.active_chat_id = c["id"]
-                    st.session_state.chat_messages = load_chat(username, c["id"])["messages"]
+                    loaded = load_chat(username, c["id"])
+                    st.session_state.chat_messages = loaded["messages"]
+                    st.session_state.chat_attachments = loaded.get("attachments", [])
                     st.rerun()
             with cols[1]:
                 if st.button("🗑️", key=f"chat_del_{c['id']}", help="Delete this chat", use_container_width=True):
@@ -308,6 +423,7 @@ def render_chat_tab(data_context: str, theme: dict, username: str = "guest"):
                     if is_active:
                         st.session_state.active_chat_id = None
                         st.session_state.pop("chat_messages", None)
+                        st.session_state.pop("chat_attachments", None)
                     st.rerun()
 
     # --- Right: the actual conversation ---
@@ -315,7 +431,9 @@ def render_chat_tab(data_context: str, theme: dict, username: str = "guest"):
         st.markdown(
             "Ask about ratings, sales, menu performance, delivery speed, or get a "
             "recommendation — answers are grounded in whatever branches and dates "
-            "are selected in the sidebar."
+            "are selected in the sidebar. You can also **attach a PDF, Word doc, "
+            "or CSV** below to ask about it directly or compare it against the "
+            "dashboard's current data."
         )
 
         if not is_configured():
@@ -326,6 +444,43 @@ def render_chat_tab(data_context: str, theme: dict, username: str = "guest"):
                 "[openrouter.ai/keys](https://openrouter.ai/keys).",
                 icon="🔑",
             )
+
+        # --- File upload ---
+        attachments = st.session_state.get("chat_attachments", [])
+        with st.expander(f"📎 Attach files{f' ({len(attachments)} attached)' if attachments else ''}", expanded=False):
+            uploaded = st.file_uploader(
+                "PDF, Word (.docx), or CSV", type=["pdf", "docx", "csv"], accept_multiple_files=True,
+                key=f"uploader_{st.session_state.active_chat_id}",
+                help="Extracted content is sent to the AI along with your question, so it can answer about the file or compare it to the dashboard's data.",
+            )
+            if uploaded:
+                existing_names = {a["name"] for a in attachments}
+                new_files = [f for f in uploaded if f.name not in existing_names]
+                if new_files:
+                    with st.spinner(f"Reading {len(new_files)} file(s)…"):
+                        for f in new_files:
+                            attachments.append(process_uploaded_file(f))
+                    st.session_state.chat_attachments = attachments
+                    save_chat(username, st.session_state.active_chat_id,
+                              _auto_title(st.session_state.chat_messages[0]["text"]) if st.session_state.get("chat_messages") else "New chat",
+                              st.session_state.get("chat_messages", []), attachments)
+                    st.rerun()
+
+            if attachments:
+                for i, a in enumerate(attachments):
+                    icon = {"pdf": "📕", "docx": "📘", "csv": "📊"}.get(a["ext"], "📄")
+                    c1, c2 = st.columns([5, 1])
+                    with c1:
+                        note = " (truncated for length)" if a.get("truncated") else ""
+                        st.markdown(f'<span class="attach-chip">{icon} {a["name"]}{note}</span>', unsafe_allow_html=True)
+                    with c2:
+                        if st.button("✕", key=f"rm_attach_{i}", help="Remove this file"):
+                            attachments.pop(i)
+                            st.session_state.chat_attachments = attachments
+                            save_chat(username, st.session_state.active_chat_id,
+                                      _auto_title(st.session_state.chat_messages[0]["text"]) if st.session_state.get("chat_messages") else "New chat",
+                                      st.session_state.get("chat_messages", []), attachments)
+                            st.rerun()
 
         messages = st.session_state.get("chat_messages", [])
 
@@ -346,7 +501,7 @@ def render_chat_tab(data_context: str, theme: dict, username: str = "guest"):
             with st.chat_message("user" if msg["role"] == "user" else "assistant", avatar=avatar):
                 st.markdown(msg["text"])
 
-        typed_prompt = st.chat_input("Ask the AI assistant about your restaurants…")
+        typed_prompt = st.chat_input("Ask the AI assistant about your restaurants or your attached files…")
         user_input = clicked_prompt or typed_prompt
 
         if user_input:
@@ -358,18 +513,20 @@ def render_chat_tab(data_context: str, theme: dict, username: str = "guest"):
                 placeholder = st.empty()
                 placeholder.markdown(_typing_indicator_html(), unsafe_allow_html=True)
                 history = messages[:-1]
-                reply = ask_gemini(user_input, history, data_context)
+                attachments_context = build_attachments_context(st.session_state.get("chat_attachments", []))
+                reply = ask_gemini(user_input, history, data_context, attachments_context)
                 placeholder.markdown(reply)
 
             messages.append({"role": "assistant", "text": reply})
             st.session_state.chat_messages = messages
 
             title = _auto_title(messages[0]["text"]) if messages else "New chat"
-            save_chat(username, st.session_state.active_chat_id, title, messages)
+            save_chat(username, st.session_state.active_chat_id, title, messages, st.session_state.get("chat_attachments", []))
             st.rerun()
 
         if messages:
             if st.button("🧹 Clear this chat", key="clear_chat_btn"):
                 st.session_state.chat_messages = []
-                save_chat(username, st.session_state.active_chat_id, "New chat", [])
+                st.session_state.chat_attachments = []
+                save_chat(username, st.session_state.active_chat_id, "New chat", [], [])
                 st.rerun()
